@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WebRTC Test Client</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, system-ui, sans-serif;
+    }
+
+    body {
+      margin: 0;
+      background: #0b1020;
+      color: #e5e7eb;
+    }
+
+    main {
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 24px 16px 40px;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 1.8rem;
+    }
+
+    p {
+      color: #9ca3af;
+      line-height: 1.5;
+    }
+
+    .panel {
+      background: #111827;
+      border: 1px solid #1f2937;
+      border-radius: 14px;
+      padding: 16px;
+      margin-top: 16px;
+    }
+
+    .actions {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-top: 16px;
+    }
+
+    label {
+      display: block;
+      font-size: 0.95rem;
+      color: #cbd5e1;
+    }
+
+    select {
+      width: 100%;
+      border: 1px solid #374151;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font: inherit;
+      color: #e5e7eb;
+      background: #0f172a;
+    }
+
+    button {
+      border: 0;
+      border-radius: 10px;
+      padding: 10px 16px;
+      font: inherit;
+      cursor: pointer;
+      color: white;
+      background: #2563eb;
+    }
+
+    button.secondary {
+      background: #374151;
+    }
+
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    audio {
+      width: 100%;
+      margin-top: 12px;
+    }
+
+    pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 0.9rem;
+      color: #cbd5e1;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>WebRTC Test Client</h1>
+    <p>Allow microphone access, then connect to the FastAPI offer endpoint and listen for the bot audio stream.</p>
+
+    <div class="panel">
+      <label for="configSelect">Translation pair</label>
+      <div class="actions">
+        <select id="configSelect"></select>
+      </div>
+
+      <div class="actions">
+        <button id="connect">Connect</button>
+        <button id="disconnect" class="secondary" disabled>Disconnect</button>
+      </div>
+      <audio id="remoteAudio" autoplay playsinline controls></audio>
+    </div>
+
+    <div class="panel">
+      <pre id="log">Idle.</pre>
+    </div>
+  </main>
+
+  <script>
+    const connectButton = document.getElementById("connect");
+    const disconnectButton = document.getElementById("disconnect");
+    const configSelect = document.getElementById("configSelect");
+    const remoteAudio = document.getElementById("remoteAudio");
+    const logEl = document.getElementById("log");
+
+    const iceServers = [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun.l.google.com:5349" },
+    ];
+
+    let peerConnection;
+    let localStream;
+    let pcId = null;
+    let connectStartedAt = 0;
+
+    async function loadConfigs() {
+      const response = await fetch("/api/translation-configs");
+      const payload = await response.json();
+
+      payload.configs.forEach((config) => {
+        const option = document.createElement("option");
+        option.value = config.id;
+        option.textContent = config.label;
+        configSelect.appendChild(option);
+      });
+
+      configSelect.value = "en-fr";
+      log(`Loaded ${payload.configs.length} translation pairs.`);
+    }
+
+    function log(message) {
+      logEl.textContent = `${new Date().toLocaleTimeString()} ${message}\n${logEl.textContent}`;
+    }
+
+    function logStep(message) {
+      const elapsed = connectStartedAt ? ` (+${Math.round(performance.now() - connectStartedAt)}ms)` : "";
+      log(`${message}${elapsed}`);
+    }
+
+    function waitForIceGatheringComplete(pc, timeoutMs = 1500) {
+      if (pc.iceGatheringState === "complete") {
+        logStep("ICE gathering already complete.");
+        return Promise.resolve();
+      }
+
+      return new Promise((resolve) => {
+        let settled = false;
+
+        const finish = (message) => {
+          if (settled) {
+            return;
+          }
+
+          settled = true;
+          clearTimeout(timeoutId);
+          pc.removeEventListener("icegatheringstatechange", onStateChange);
+          logStep(message);
+          resolve();
+        };
+
+        const onStateChange = () => {
+          logStep(`ICE gathering state changed to ${pc.iceGatheringState}.`);
+          if (pc.iceGatheringState === "complete") {
+            finish("ICE gathering completed.");
+          }
+        };
+
+        const timeoutId = window.setTimeout(() => {
+          finish(`ICE gathering timeout after ${timeoutMs}ms, proceeding with current candidates.`);
+        }, timeoutMs);
+
+        logStep(`Waiting for ICE gathering to complete. Current state: ${pc.iceGatheringState}.`);
+        pc.addEventListener("icegatheringstatechange", onStateChange);
+      });
+    }
+
+    async function disconnect() {
+      disconnectButton.disabled = true;
+      connectButton.disabled = false;
+
+      if (peerConnection) {
+        peerConnection.getSenders().forEach((sender) => sender.track?.stop());
+        peerConnection.close();
+        peerConnection = null;
+      }
+
+      if (localStream) {
+        localStream.getTracks().forEach((track) => track.stop());
+        localStream = null;
+      }
+
+      pcId = null;
+      remoteAudio.srcObject = null;
+      log("Disconnected.");
+    }
+
+    async function connect() {
+      connectStartedAt = performance.now();
+      connectButton.disabled = true;
+      logStep("Connect clicked.");
+      logStep("Requesting microphone access...");
+
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        logStep("Microphone access granted.");
+        peerConnection = new RTCPeerConnection({ iceServers });
+        logStep("RTCPeerConnection created.");
+
+        peerConnection.onicegatheringstatechange = () => {
+          logStep(`onicegatheringstatechange: ${peerConnection.iceGatheringState}`);
+        };
+
+        peerConnection.oniceconnectionstatechange = () => {
+          logStep(`oniceconnectionstatechange: ${peerConnection.iceConnectionState}`);
+        };
+
+        peerConnection.onsignalingstatechange = () => {
+          logStep(`onsignalingstatechange: ${peerConnection.signalingState}`);
+        };
+
+        peerConnection.onicecandidate = (event) => {
+          if (event.candidate) {
+            logStep("onicecandidate: candidate received.");
+          } else {
+            logStep("onicecandidate: candidate gathering finished.");
+          }
+        };
+
+        peerConnection.ontrack = (event) => {
+          remoteAudio.srcObject = event.streams[0];
+          logStep("Received remote audio track.");
+        };
+
+        peerConnection.onconnectionstatechange = () => {
+          logStep(`Peer connection state: ${peerConnection.connectionState}`);
+          if (["failed", "closed", "disconnected"].includes(peerConnection.connectionState)) {
+            disconnect();
+          }
+        };
+
+        logStep(`Adding ${localStream.getTracks().length} local track(s).`);
+        localStream.getTracks().forEach((track) => peerConnection.addTrack(track, localStream));
+
+        logStep("Creating SDP offer...");
+        const offer = await peerConnection.createOffer();
+        logStep("SDP offer created.");
+        await peerConnection.setLocalDescription(offer);
+        logStep("Local description set.");
+        await waitForIceGatheringComplete(peerConnection);
+
+        logStep("Sending offer to server...");
+        const response = await fetch("/api/offer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sdp: peerConnection.localDescription.sdp,
+            type: peerConnection.localDescription.type,
+            config_id: configSelect.value,
+            pc_id: pcId,
+          }),
+        });
+        logStep(`Offer response received with status ${response.status}.`);
+
+        const answer = await response.json();
+        if (!response.ok || answer.error) {
+          throw new Error(answer.error || "Offer request failed");
+        }
+
+        pcId = answer.pc_id;
+        logStep(`Applying remote description for pc_id ${pcId}.`);
+        await peerConnection.setRemoteDescription(answer);
+
+        disconnectButton.disabled = false;
+        logStep(`Connected with pc_id: ${pcId}`);
+      } catch (error) {
+        logStep(`Error: ${error.message}`);
+        await disconnect();
+      }
+    }
+
+    connectButton.addEventListener("click", connect);
+    disconnectButton.addEventListener("click", disconnect);
+
+    loadConfigs().catch((error) => {
+      connectButton.disabled = true;
+      log(`Failed to load translation pairs: ${error.message}`);
+    });
+  </script>
+</body>
+</html>
